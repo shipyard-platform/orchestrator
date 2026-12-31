@@ -63,6 +63,12 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
+      - name: Require main for publishing
+        if: ${{ !inputs.prod_verify_only && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::PROD publishing is available only from main."
+          exit 1
+
       - name: Read the PROD snapshot App identity
         id: prod-vault
         uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc
@@ -81,7 +87,8 @@ jobs:
           client-id: ${{ vars.DAILY_SNAPSHOT_GITHUB_APP_CLIENT_ID }}
           private-key: ${{ steps.prod-vault.outputs.APP_PRIVATE_KEY }}
           owner: ${{ matrix.owner }}
-          permission-administration: ${{ inputs.prod_verify_only && 'read' || 'write' }}
+          # GitHub omits ruleset bypass actors without ruleset write access.
+          permission-administration: write
           permission-contents: ${{ inputs.prod_verify_only && 'read' || 'write' }}
 
       - name: Publish or verify protected PROD releases
