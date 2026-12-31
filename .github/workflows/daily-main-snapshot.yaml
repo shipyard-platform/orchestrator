@@ -16,6 +16,10 @@ on:
     - cron: "0 16 * * *"
   workflow_dispatch:
     inputs:
+      prod_release_version:
+        description: Optional PROD release version (vYYYY-MM-DD). Skips candidate builds.
+        required: false
+        type: string
       source_ref:
         description: 基础仓库来源；留空使用 main，并在本次运行固定为 commit SHA。
         required: false
@@ -40,7 +44,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prod-release:
+    name: Publish protected main snapshots
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.prod_release_version != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Publish and verify PROD releases
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_GH_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.prod_release_version }}
+        run: python3 .github/scripts/prod-main-release.py
+
   resolve-snapshot-tag:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.prod_release_version == '' }}
     name: "[1/5] Prepare | declaration and SHAs"
     runs-on: ubuntu-latest
     permissions:
@@ -283,7 +302,7 @@ jobs:
   snapshot-summary:
     name: "[4/4] Summary | actual receipts"
     needs: [resolve-snapshot-tag, snapshot, snapshot-gate]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.prod_release_version == '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
