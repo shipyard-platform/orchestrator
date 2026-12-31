@@ -8,6 +8,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ORGS = ("shipyard-kit", "shipyard-platform", "shipyard-products")
+owner = os.environ.get("SNAPSHOT_OWNER")
+if owner and owner not in ORGS:
+    raise SystemExit("Unsupported snapshot organization")
+verify_only = os.environ.get("VERIFY_ONLY") == "true"
 version = os.environ["RELEASE_VERSION"]
 if not re.fullmatch(r"v[0-9]{4}-[0-9]{2}-[0-9]{2}", version):
     raise SystemExit("Expected vYYYY-MM-DD")
@@ -17,6 +21,8 @@ rules = [{"type": "update"}, {"type": "deletion"}]
 
 
 def api(path, method="GET", payload=None, *, missing=False, paginate=False):
+    if verify_only and method != "GET":
+        raise RuntimeError("Verification allows only read requests")
     args = ["gh", "api", "-X", method, path]
     if paginate:
         args += ["--paginate", "--slurp"]
@@ -51,7 +57,7 @@ def snapshot(repo):
 def publish(item):
     name, status, sha = item
     if status != "ready":
-        return f"{name} {status} {sha or ''}", status == "archived"
+        return f"{name} {status} {sha or ''}", False
     repo = f"repos/{name}"
     tag_path = f"{repo}/git/ref/tags/{version}"
     release_path = f"{repo}/releases/tags/{version}"
@@ -60,11 +66,14 @@ def publish(item):
         obj = tag["object"]
         while obj["type"] == "tag":
             obj = api(f"{repo}/git/tags/{obj['sha']}")["object"]
-        if obj["type"] != "commit" or obj["sha"] != sha:
-            raise RuntimeError("existing tag points to a different commit")
+        if obj["type"] != "commit" or (not verify_only and obj["sha"] != sha):
+            raise RuntimeError("tag does not resolve to the expected commit")
+        return obj["sha"]
 
     try:
         tag = api(tag_path, missing=True)
+        if not tag and verify_only:
+            raise RuntimeError("release tag is missing")
         if tag:
             verify_tag(tag)
         policy = {
@@ -80,6 +89,8 @@ def publish(item):
                          p["name"] == policy["name"] and p["source_type"] == "Repository"), None)
         if existing:
             actual = api(f"{repo}/rulesets/{existing['id']}")
+        elif verify_only:
+            raise RuntimeError("release tag protection is missing")
         else:
             actual = api(f"{repo}/rulesets", "POST", policy)
         actual_rules = actual.pop("rules", [])
@@ -95,8 +106,10 @@ def publish(item):
             raise RuntimeError("tag ruleset does not match the requested protection")
         if not tag:
             api(f"{repo}/git/refs", "POST", {"ref": ref, "sha": sha})
-        verify_tag(api(tag_path))
+        tagged_sha = verify_tag(api(tag_path))
         release = api(release_path, missing=True)
+        if not release and verify_only:
+            raise RuntimeError("published release is missing")
         if not release:
             release = api(f"{repo}/releases", "POST", {
                 "tag_name": version, "name": version, "draft": False,
@@ -105,17 +118,27 @@ def publish(item):
             })
         if release["draft"] or release["prerelease"]:
             raise RuntimeError("existing release is not a published production release")
-        return f"{name} published {sha} {release['html_url']}", False
+        outcome = "verified" if verify_only else "published"
+        return f"{name} {outcome} {tagged_sha} {release['html_url']}", False
     except RuntimeError as error:
         return f"{name} FAILED {sha}: {error}", True
 
 
 with ThreadPoolExecutor(max_workers=8) as pool:
     inventory = [
-        repo for org in ORGS
+        repo for org in ((owner,) if owner else ORGS)
         for page in api(f"orgs/{org}/repos?per_page=100&type=all", paginate=True)
         for repo in page
     ]
+    if owner:
+        # The app-token inventory provides an independent coverage check.
+        installed = {
+            repo["full_name"] for page in api("installation/repositories?per_page=100", paginate=True)
+            for repo in page["repositories"]
+        }
+        expected = {repo["full_name"] for repo in inventory}
+        if not expected or expected != installed:
+            raise SystemExit(f"Incomplete installation inventory for {owner}")
     manifest = list(pool.map(snapshot, inventory))
     for name, status, sha in manifest:
         print(f"{name} {status} {sha or ''}", flush=True)
