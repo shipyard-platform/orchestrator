@@ -16,6 +16,14 @@ on:
     - cron: "0 16 * * *"
   workflow_dispatch:
     inputs:
+      prod_release_version:
+        description: Optional PROD release version (vYYYY-MM-DD). Skips candidate builds.
+        required: false
+        type: string
+      prod_verify_only:
+        description: Verify existing PROD releases without creating tags, rulesets or releases.
+        type: boolean
+        default: true
       source_ref:
         description: 基础仓库来源；留空使用 main，并在本次运行固定为 commit SHA。
         required: false
@@ -36,11 +44,63 @@ permissions:
   contents: read
 
 concurrency:
-  group: daily-main-snapshot-${{ inputs.delivery_scope || 'web-saas' }}
+  group: daily-main-snapshot-${{ inputs.prod_release_version != '' && 'prod-release' || inputs.delivery_scope || 'web-saas' }}
   cancel-in-progress: false
 
 jobs:
+  prod-release:
+    name: PROD Release | ${{ matrix.owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.prod_release_version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        owner: [shipyard-kit, shipyard-platform, shipyard-products]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Require main for publishing
+        if: ${{ !inputs.prod_verify_only && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::PROD publishing is available only from main."
+          exit 1
+
+      - name: Read the PROD snapshot App identity
+        id: prod-vault
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc
+        with:
+          url: https://vault.svc.plus
+          method: jwt
+          role: github-actions-orchestrator-prod-snapshot
+          jwtGithubAudience: vault
+          exportEnv: false
+          secrets: kv/data/CICD/github-app/daily-snapshot app_private_key | APP_PRIVATE_KEY
+
+      - name: Mint an organization-scoped snapshot token
+        id: prod-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.DAILY_SNAPSHOT_GITHUB_APP_CLIENT_ID }}
+          private-key: ${{ steps.prod-vault.outputs.APP_PRIVATE_KEY }}
+          owner: ${{ matrix.owner }}
+          # GitHub omits ruleset bypass actors without ruleset write access.
+          permission-administration: write
+          permission-contents: ${{ inputs.prod_verify_only && 'read' || 'write' }}
+
+      - name: Publish or verify protected PROD releases
+        env:
+          GH_TOKEN: ${{ steps.prod-token.outputs.token }}
+          SNAPSHOT_OWNER: ${{ matrix.owner }}
+          VERIFY_ONLY: ${{ inputs.prod_verify_only }}
+          RELEASE_VERSION: ${{ inputs.prod_release_version }}
+        run: python3 .github/scripts/prod-main-release.py
+
   resolve-snapshot-tag:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.prod_release_version == '' }}
     name: "[1/5] Prepare | declaration and SHAs"
     runs-on: ubuntu-latest
     permissions:
@@ -283,7 +343,7 @@ jobs:
   snapshot-summary:
     name: "[4/4] Summary | actual receipts"
     needs: [resolve-snapshot-tag, snapshot, snapshot-gate]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.prod_release_version == '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
