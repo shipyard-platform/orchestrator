@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 ORGS = ("shipyard-kit", "shipyard-platform", "shipyard-products")
@@ -21,9 +22,16 @@ def api(path, method="GET", payload=None, *, missing=False, paginate=False):
         args += ["--paginate", "--slurp"]
     if payload is not None:
         args += ["--input", "-"]
-    result = subprocess.run(
-        args, input=json.dumps(payload), text=True, capture_output=True
-    )
+    for attempt in range(4):
+        result = subprocess.run(
+            args, input=json.dumps(payload), text=True, capture_output=True
+        )
+        transient = any(reason in result.stderr for reason in (
+            "timeout", "connection reset", "(HTTP 502)", "(HTTP 503)", "(HTTP 504)"
+        ))
+        if method != "GET" or not result.returncode or not transient or attempt == 3:
+            break
+        time.sleep(2 ** attempt)
     if result.returncode:
         if missing and "(HTTP 404)" in result.stderr:
             return None
@@ -91,7 +99,7 @@ def publish(item):
         return f"{name} FAILED {sha}: {error}", True
 
 
-with ThreadPoolExecutor(max_workers=3) as pool:
+with ThreadPoolExecutor(max_workers=8) as pool:
     inventory = [
         repo for org in ORGS
         for page in api(f"orgs/{org}/repos?per_page=100&type=all", paginate=True)
@@ -101,9 +109,12 @@ with ThreadPoolExecutor(max_workers=3) as pool:
     for name, status, sha in manifest:
         print(f"{name} {status} {sha or ''}", flush=True)
 
-    results = list(pool.map(publish, manifest))
+with ThreadPoolExecutor(max_workers=3) as pool:
+    results = []
+    for result in pool.map(publish, manifest):
+        print(result[0], flush=True)
+        results.append(result)
     summary = "\n".join(line for line, _ in results)
-    print(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
             output.write(f"### {version}\n\n```text\n{summary}\n```\n")
