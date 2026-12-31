@@ -11,7 +11,6 @@ on:
       - .github/workflows/daily-main-snapshot.yaml
       - .github/actions/resolve-daily-candidate/**
       - .github/actions/candidate-gate/**
-      - .github/actions/dispatch-uat-owner/**
       - .github/actions/daily-candidate-summary/**
   schedule:
     - cron: "0 16 * * *"
@@ -29,16 +28,6 @@ on:
         type: string
       snapshot_tag:
         description: 可选的全新 daily-build-* UAT 候选编号；留空自动分配不可复用的 rN。
-        required: false
-        default: ""
-        type: string
-      deploy_after_build:
-        description: 构建门禁通过后，是否按 GitOps 声明显式派发 UAT owner。
-        required: false
-        default: false
-        type: boolean
-      target_ref:
-        description: 显式 UAT GitOps 目标标识；deploy_after_build=true 时必须与声明一致。
         required: false
         default: ""
         type: string
@@ -291,73 +280,9 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  dispatch-environment:
-    name: "[4/5] Dispatch | explicit UAT owner"
-    needs: [resolve-snapshot-tag, snapshot-gate]
-    if: >-
-      ${{
-        always() &&
-        needs.resolve-snapshot-tag.result == 'success' &&
-        needs.snapshot-gate.result == 'success' &&
-        inputs.deploy_after_build == true
-      }}
-    runs-on: ubuntu-latest
-    environment: uat
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Check out Orchestrator dispatch control
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-
-      - name: Download the fixed candidate manifest
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: daily-candidate-manifest
-          path: ${{ runner.temp }}/daily-candidate-manifest
-
-      - name: Load the repository-scoped GitHub App identity
-        id: vault
-        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
-        with:
-          url: https://vault.svc.plus
-          method: jwt
-          role: github-actions-platform-ops-toolkit-uat
-          jwtGithubAudience: vault
-          secrets: |
-            kv/data/CICD/github-app/daily-snapshot app_private_key | APP_PRIVATE_KEY
-
-      - name: Mint a token for the declared UAT owner
-        id: uat-owner-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
-        with:
-          client-id: ${{ vars.DAILY_SNAPSHOT_GITHUB_APP_CLIENT_ID }}
-          private-key: ${{ steps.vault.outputs.APP_PRIVATE_KEY }}
-          owner: ${{ needs.resolve-snapshot-tag.outputs.uat_owner }}
-          repositories: ${{ needs.resolve-snapshot-tag.outputs.uat_repository }}
-          permission-actions: write
-          permission-contents: write
-
-      - name: Dispatch and validate the declared UAT owner
-        id: dispatch
-        uses: ./.github/actions/dispatch-uat-owner
-        with:
-          dispatch-json: ${{ needs.resolve-snapshot-tag.outputs.uat_dispatch }}
-          candidate-manifest: ${{ runner.temp }}/daily-candidate-manifest/candidate-manifest.json
-          candidate-fingerprint: ${{ needs.snapshot-gate.outputs.candidate_fingerprint }}
-          github-token: ${{ steps.uat-owner-token.outputs.token }}
-
-      - name: Preserve the validated UAT owner receipt
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: daily-candidate-uat-receipt
-          path: ${{ steps.dispatch.outputs.receipt_path }}
-          if-no-files-found: error
-          retention-days: 90
-
   snapshot-summary:
-    name: "[5/5] Summary | actual receipts"
-    needs: [resolve-snapshot-tag, snapshot, snapshot-gate, dispatch-environment]
+    name: "[4/4] Summary | actual receipts"
+    needs: [resolve-snapshot-tag, snapshot, snapshot-gate]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -371,8 +296,8 @@ jobs:
         with:
           candidate-id: ${{ needs.resolve-snapshot-tag.outputs.candidate_id }}
           candidate-fingerprint: ${{ needs.snapshot-gate.outputs.candidate_fingerprint }}
-          deploy-requested: ${{ inputs.deploy_after_build || false }}
+          deploy-requested: false
           prepare-result: ${{ needs.resolve-snapshot-tag.result }}
           build-result: ${{ needs.snapshot.result }}
           gate-result: ${{ needs.snapshot-gate.result }}
-          dispatch-result: ${{ needs.dispatch-environment.result }}
+          dispatch-result: skipped
