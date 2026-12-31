@@ -82,7 +82,16 @@ def publish(item):
             actual = api(f"{repo}/rulesets/{existing['id']}")
         else:
             actual = api(f"{repo}/rulesets", "POST", policy)
-        if any(actual.get(key) != value for key, value in policy.items()):
+        actual_rules = actual.pop("rules", [])
+        expected_types = {rule["type"] for rule in rules}
+        actual_types = {rule["type"] for rule in actual_rules}
+        allows_updates = any(
+            rule.get("parameters", {}).get("update_allows_fetch_and_merge", False)
+            for rule in actual_rules
+        )
+        if (actual_types != expected_types or allows_updates or any(
+            actual.get(key) != value for key, value in policy.items() if key != "rules"
+        )):
             raise RuntimeError("tag ruleset does not match the requested protection")
         if not tag:
             api(f"{repo}/git/refs", "POST", {"ref": ref, "sha": sha})
@@ -92,7 +101,7 @@ def publish(item):
             release = api(f"{repo}/releases", "POST", {
                 "tag_name": version, "name": version, "draft": False,
                 "prerelease": False, "make_latest": "false",
-                "body": f"2026 PROD year-end source snapshot. main commit: {sha}",
+                "body": f"PROD source snapshot. main commit: {sha}",
             })
         if release["draft"] or release["prerelease"]:
             raise RuntimeError("existing release is not a published production release")
