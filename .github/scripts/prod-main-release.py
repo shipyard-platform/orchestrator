@@ -33,7 +33,9 @@ def api(path, method="GET", payload=None, *, missing=False, paginate=False):
             break
         time.sleep(2 ** attempt)
     if result.returncode:
-        if missing and "(HTTP 404)" in result.stderr:
+        if missing and any(reason in result.stderr for reason in (
+            "(HTTP 404)", "Git Repository is empty. (HTTP 409)"
+        )):
             return None
         raise RuntimeError(f"{method} {path}: {result.stderr.strip()}")
     return json.loads(result.stdout)
