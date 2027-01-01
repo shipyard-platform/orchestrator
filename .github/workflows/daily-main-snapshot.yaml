@@ -5,13 +5,6 @@
 name: Daily Main Snapshot
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/daily-main-snapshot.yaml
-      - .github/actions/resolve-daily-candidate/**
-      - .github/actions/candidate-gate/**
-      - .github/actions/daily-candidate-summary/**
   schedule:
     - cron: "0 16 * * *"
   workflow_dispatch:
@@ -24,6 +17,10 @@ on:
         description: Verify existing PROD releases without creating tags, rulesets or releases.
         type: boolean
         default: true
+      uat_auth_only:
+        description: Check UAT Vault and base repository access without building or tagging.
+        type: boolean
+        default: false
       source_ref:
         description: 基础仓库来源；留空使用 main，并在本次运行固定为 commit SHA。
         required: false
@@ -126,7 +123,7 @@ jobs:
         with:
           url: https://vault.svc.plus
           method: jwt
-          role: github-actions-platform-ops-toolkit-uat
+          role: github-actions-orchestrator-uat-snapshot
           jwtGithubAudience: vault
           secrets: |
             kv/data/CICD/github-app/daily-snapshot app_private_key | APP_PRIVATE_KEY
@@ -137,7 +134,7 @@ jobs:
         with:
           client-id: ${{ vars.DAILY_SNAPSHOT_GITHUB_APP_CLIENT_ID }}
           private-key: ${{ steps.vault.outputs.APP_PRIVATE_KEY }}
-          owner: ai-workspace-infra
+          owner: shipyard-platform
           repositories: |
             gitops
             artifacts
@@ -148,7 +145,7 @@ jobs:
       - name: Check out the selected GitOps declaration
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          repository: ai-workspace-infra/gitops
+          repository: shipyard-platform/gitops
           ref: ${{ inputs.source_ref || 'main' }}
           path: gitops
           token: ${{ steps.infra-token.outputs.token }}
@@ -157,7 +154,7 @@ jobs:
       - name: Check out the Artifacts owner
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          repository: ai-workspace-infra/artifacts
+          repository: shipyard-platform/artifacts
           ref: ${{ inputs.source_ref || 'main' }}
           path: artifacts
           token: ${{ steps.infra-token.outputs.token }}
@@ -166,7 +163,7 @@ jobs:
       - name: Check out the IaC owner
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          repository: ai-workspace-infra/iac_modules
+          repository: shipyard-platform/iac_modules
           ref: ${{ inputs.source_ref || 'main' }}
           path: iac_modules
           token: ${{ steps.infra-token.outputs.token }}
@@ -175,13 +172,27 @@ jobs:
       - name: Check out the Playbooks owner
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          repository: ai-workspace-infra/playbooks
+          repository: shipyard-platform/playbooks
           ref: ${{ inputs.source_ref || 'main' }}
           path: playbooks
           token: ${{ steps.infra-token.outputs.token }}
           persist-credentials: false
 
+      - name: Verify access to the registry credentials used by UAT builds
+        if: ${{ inputs.uat_auth_only }}
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc
+        with:
+          url: https://vault.svc.plus
+          method: jwt
+          role: github-actions-orchestrator-uat-snapshot
+          jwtGithubAudience: vault
+          exportEnv: false
+          secrets: |
+            kv/data/CICD GHCR_USERNAME | GHCR_USERNAME ;
+            kv/data/CICD GHCR_TOKEN | GHCR_TOKEN
+
       - name: Resolve the reviewed component repository scope
+        if: ${{ !inputs.uat_auth_only }}
         id: declaration
         uses: ./.github/actions/resolve-daily-candidate
         with:
@@ -198,6 +209,7 @@ jobs:
           target-ref: ${{ inputs.target_ref || '' }}
 
       - name: Mint a read-only token for the declared component repositories
+        if: ${{ !inputs.uat_auth_only }}
         id: component-read-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
         with:
@@ -208,6 +220,7 @@ jobs:
           permission-contents: read
 
       - name: Resolve immutable SHAs, component matrix and candidate ID
+        if: ${{ !inputs.uat_auth_only }}
         id: resolve
         uses: ./.github/actions/resolve-daily-candidate
         with:
@@ -227,7 +240,7 @@ jobs:
   snapshot:
     name: "[2/5] Build | ${{ matrix.name }}"
     needs: resolve-snapshot-tag
-    if: ${{ needs.resolve-snapshot-tag.result == 'success' }}
+    if: ${{ needs.resolve-snapshot-tag.result == 'success' && !inputs.uat_auth_only }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -242,7 +255,7 @@ jobs:
         with:
           url: https://vault.svc.plus
           method: jwt
-          role: github-actions-platform-ops-toolkit-uat
+          role: github-actions-orchestrator-uat-snapshot
           jwtGithubAudience: vault
           secrets: |
             kv/data/CICD/github-app/daily-snapshot app_private_key | APP_PRIVATE_KEY ;
@@ -255,7 +268,7 @@ jobs:
         with:
           client-id: ${{ vars.DAILY_SNAPSHOT_GITHUB_APP_CLIENT_ID }}
           private-key: ${{ steps.vault.outputs.APP_PRIVATE_KEY }}
-          owner: ai-workspace-infra
+          owner: shipyard-platform
           repositories: artifacts
           permission-contents: read
 
@@ -273,7 +286,7 @@ jobs:
       - name: Check out the fixed Artifacts owner
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          repository: ai-workspace-infra/artifacts
+          repository: shipyard-platform/artifacts
           ref: ${{ needs.resolve-snapshot-tag.outputs.artifacts_sha }}
           path: artifacts
           token: ${{ steps.artifacts-token.outputs.token }}
@@ -343,7 +356,7 @@ jobs:
   snapshot-summary:
     name: "[4/4] Summary | actual receipts"
     needs: [resolve-snapshot-tag, snapshot, snapshot-gate]
-    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.prod_release_version == '') }}
+    if: ${{ always() && !inputs.uat_auth_only && (github.event_name != 'workflow_dispatch' || inputs.prod_release_version == '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
